@@ -385,3 +385,37 @@ def test_compaction_settings_defaults_validation_and_current_session(client):
     finally:
         controller.busy = False
     assert controller.agent.meta["model_calls"] == 0
+
+def test_plaintext_endpoints_need_an_explicit_allowance(monkeypatch):
+    """http:// is loopback-only unless the person has allowed it: a LAN inference server is a legitimate target,
+    and refusing it pushes people to hand-edit config instead, which is less safe than the check it avoids."""
+    monkeypatch.delenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", raising=False)
+    assert workbench.endpoint("http://127.0.0.1:8124/v1")
+    assert workbench.endpoint("https://example.invalid/v1")
+    with pytest.raises(workbench.WorkbenchError):
+        workbench.endpoint("http://lan-host.invalid:8791/v1")
+
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "lan-host.invalid")
+    assert workbench.endpoint("http://lan-host.invalid:8791/v1")
+    with pytest.raises(workbench.WorkbenchError):
+        workbench.endpoint("http://other-host.invalid:8791/v1")   # an allowlist is exact, not a wildcard
+
+
+def test_cidr_allowance_matches_the_resolved_address(monkeypatch):
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "192.168.0.0/16")
+    monkeypatch.setattr(workbench.socket, "getaddrinfo",
+                        lambda host, port, *a, **k: [(2, 1, 6, "", ("192.168.2.99", 0))])
+    assert workbench.endpoint("http://in-lan.invalid:8791/v1")
+
+    monkeypatch.setattr(workbench.socket, "getaddrinfo",
+                        lambda host, port, *a, **k: [(2, 1, 6, "", ("8.8.8.8", 0))])
+    with pytest.raises(workbench.WorkbenchError):
+        workbench.endpoint("http://not-lan.invalid:8791/v1")
+
+    # A name that does not resolve is never allowed by a CIDR entry: the lookup is what decides, so a failure
+    # must not fall through to "allow".
+    monkeypatch.setattr(workbench.socket, "getaddrinfo",
+                        lambda host, port, *a, **k: (_ for _ in ()).throw(OSError("no such host")))
+    with pytest.raises(workbench.WorkbenchError):
+        workbench.endpoint("http://unresolvable.invalid:8791/v1")
+
