@@ -1,0 +1,93 @@
+"""Which plain-http destinations this installation is allowed to reach.
+
+Split out from workbench so both the settings form and the request path can use it: importing workbench from
+providers would be a circular import (workbench -> attachments -> agent -> providers), and the rule has to be
+usable from the request path or it is not enforced where it matters.
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import socket
+from urllib.parse import urlsplit
+
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+class PlaintextEndpointError(RuntimeError):
+    """A plain http call to a destination the person has not allowed."""
+
+
+def allowance() -> list[str]:
+    """FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS: a comma-separated list of hostnames and CIDR blocks."""
+    return [item.strip() for item in os.environ.get("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "").split(",")
+            if item.strip()]
+
+
+def _networks() -> list:
+    out = []
+    for item in allowance():
+        if "/" not in item:
+            continue
+        try:
+            out.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    return out
+
+
+def host_allowed(hostname: str) -> bool:
+    """May this literal hostname or address be reached over plain http?
+
+    Hostnames are compared literally and never resolved here. Whether a name is private is decided when the
+    connection is made, not when a setting is saved, because the name can answer differently the second time.
+    """
+    name = (hostname or "").strip().lower().strip("[]")
+    if not name:
+        return False
+    if name in LOOPBACK:
+        return True
+    if name in {item.lower() for item in allowance() if "/" not in item}:
+        return True
+    networks = _networks()
+    try:
+        ip = ipaddress.ip_address(name)
+    except ValueError:
+        return False                        # a hostname is decided by its resolved address, in check_url()
+    return bool(networks) and any(ip in network for network in networks)
+
+
+def resolve(hostname: str) -> list:
+    """The addresses this hostname answers with, or a PlaintextEndpointError if it answers with none."""
+    try:
+        return [ipaddress.ip_address(info[4][0]) for info in socket.getaddrinfo(hostname, None)]
+    except (socket.gaierror, OSError, ValueError):
+        raise PlaintextEndpointError(f"{hostname} could not be resolved.") from None
+
+
+def check_url(url: str) -> None:
+    """Refuse an http:// URL whose destination is not allowed, before anything is sent to it.
+
+    This runs at connection time on purpose. Checking when a setting is saved proves nothing about the
+    connection: the URL keeps its hostname, the provider resolves it again when it connects, and a name that
+    answered with a private address at save time can answer with a public one later — sending the API key over
+    HTTP outside the network the person allowed. Here the address is known, so the answer means something.
+
+    Every address the name answers with has to be allowed, since the connection is made by hostname and the peer
+    can otherwise pick the one that was not meant. Only http:// is gated: HTTPS is already the rule for
+    everything, and a check that broke encrypted traffic would be worse than the one it avoids.
+    """
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return
+    if parsed.scheme != "http" or not parsed.hostname:
+        return
+    hostname = parsed.hostname
+    if host_allowed(hostname):
+        return
+    addresses = resolve(hostname)
+    if not addresses or not all(host_allowed(str(ip)) for ip in addresses):
+        raise PlaintextEndpointError(
+            f"{url} is plain http to {hostname} ({', '.join(str(a) for a in addresses)}) and "
+            f"FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS does not allow it. Use https, or allow that host or network.")

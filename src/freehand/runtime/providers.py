@@ -43,9 +43,11 @@ from typing import Any, Callable, Iterator
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth, imagefiles
     from .calltrace import mark_cache_points
+    from .plaintext import check_url as _check_url
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     import imagefiles  # noqa: E402
+    from plaintext import check_url as _check_url  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
@@ -692,6 +694,13 @@ def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
 
 def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any) -> dict[str, Any]:
     """POST a JSON body; read a stream when one was asked for (the ChatGPT route sends no Content-Type), else JSON."""
+    # Every provider's HTTP egress goes through here, so this is the one place a plain-http destination can be
+    # checked against the address the connection will actually use — before the body and the Authorization header
+    # are on the wire. Checking when the setting was saved proves nothing: the name is resolved again here.
+    # Every provider's HTTP egress goes through here, so this is the one place a plain-http destination can be
+    # checked against the address the connection will actually use — before the body and the Authorization
+    # header are on the wire. Checking when the setting was saved proves nothing: the name is resolved again here.
+    _check_url(url)
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
     if not req.has_header("User-agent"):
         req.add_header("User-Agent", agent.user_agent)

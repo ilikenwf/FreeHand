@@ -4,8 +4,6 @@ from __future__ import annotations
 import csv
 import io
 import json
-import socket
-import ipaddress
 import os
 import re
 import shlex
@@ -19,6 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from freehand import __version__, attachments, limits, safepath, session, workbench_state
+from freehand.runtime import plaintext
 from freehand.runtime import auth
 from freehand.terminals import Terminal
 
@@ -243,57 +242,6 @@ def git_status(cwd: Path) -> dict:
             "remotes": read("remote").splitlines(), "stashes": read("stash", "list").splitlines()}
 
 
-def _plaintext_endpoint_ok(parsed) -> bool:
-    """May this http:// endpoint be saved without TLS?
-
-    Loopback always. Otherwise only what the person has explicitly allowed, by exact hostname or by private
-    network: self-hosted inference and gateways usually live on a LAN or a tailnet over plain HTTP, and refusing
-    those pushes people to put credentials on a public endpoint or to edit config files by hand instead — which
-    is less safe than the check it was avoiding, not more.
-
-    FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS takes a comma-separated list. Entries are exact hostnames ("towpig"),
-    or CIDR blocks to match a resolved address against ("192.168.0.0/16"). Default is empty, so the rule is
-    unchanged unless someone opts in; a name that does not resolve is not allowed.
-    """
-    hostname = (parsed.hostname or "").lower()
-    if hostname in ("127.0.0.1", "localhost", "::1"):
-        return True
-    allowed = [item.strip() for item in os.environ.get("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "").split(",")
-               if item.strip()]
-    if not allowed:
-        return False
-    # DNS hostnames are case-insensitive, so an entry is compared the same way the URL's is.
-    names = {item.lower() for item in allowed if "/" not in item}
-    if hostname in names or f"{hostname}:{parsed.port or (443 if parsed.scheme == 'https' else 80)}" in names:
-        return True
-    networks = []
-    for item in allowed:
-        if "/" not in item:
-            continue
-        try:
-            networks.append(ipaddress.ip_network(item, strict=False))
-        except ValueError:
-            continue
-    if not networks:
-        return False                                  # nothing to resolve against: no point paying for a lookup
-    try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(hostname, None)}
-    except (socket.gaierror, OSError):
-        return False                                  # an unresolvable name is not allowed by a CIDR entry
-    # Every address has to be inside the allowance, not just one of them. A name that answers with both a private
-    # and a public address would otherwise pass, and the connection is made by hostname — so the peer could pick
-    # the public one and send credentials over HTTP outside the network the person allowed.
-    resolved = set()
-    for address in addresses:
-        try:
-            resolved.add(ipaddress.ip_address(address))
-        except ValueError:
-            return False
-    if not resolved:
-        return False
-    return all(any(ip in network for network in networks) for ip in resolved)
-
-
 def endpoint(value: Any) -> str:
     require(isinstance(value, str), "An endpoint must be a URL.")
     try:
@@ -301,8 +249,9 @@ def endpoint(value: Any) -> str:
         require(parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username
                 and not parsed.password and not parsed.query and not parsed.fragment,
                 "Use an http(s) endpoint without credentials, query parameters or fragments.")
-        require(parsed.scheme == "https" or _plaintext_endpoint_ok(parsed),
-                "Remote endpoints must use HTTPS. HTTP is allowed only on loopback.")
+        require(parsed.scheme == "https" or plaintext.host_allowed(parsed.hostname or ""),
+                "Remote endpoints must use HTTPS. HTTP is allowed only on loopback, or for a host or network "
+                "listed in FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS.")
     except ValueError:
         raise WorkbenchError("Invalid endpoint URL.") from None
     return value.rstrip("/")

@@ -387,8 +387,8 @@ def test_compaction_settings_defaults_validation_and_current_session(client):
     assert controller.agent.meta["model_calls"] == 0
 
 def test_plaintext_endpoints_need_an_explicit_allowance(monkeypatch):
-    """http:// is loopback-only unless the person has allowed it: a LAN inference server is a legitimate target,
-    and refusing it pushes people to hand-edit config instead, which is less safe than the check it avoids."""
+    """http:// is loopback-only unless allowed: a LAN inference server is a legitimate target, and refusing it
+    pushes people to hand-edit config instead, which is less safe than the check it avoids."""
     monkeypatch.delenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", raising=False)
     assert workbench.endpoint("http://127.0.0.1:8124/v1")
     assert workbench.endpoint("https://example.invalid/v1")
@@ -401,55 +401,72 @@ def test_plaintext_endpoints_need_an_explicit_allowance(monkeypatch):
         workbench.endpoint("http://other-host.invalid:8791/v1")   # an allowlist is exact, not a wildcard
 
 
-def test_cidr_allowance_matches_the_resolved_address(monkeypatch):
-    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "192.168.0.0/16")
-    monkeypatch.setattr(workbench.socket, "getaddrinfo",
-                        lambda host, port, *a, **k: [(2, 1, 6, "", ("192.168.2.99", 0))])
-    assert workbench.endpoint("http://in-lan.invalid:8791/v1")
+def test_the_connection_address_is_what_gets_checked(monkeypatch):
+    """The rule is enforced when the connection is made, not when the setting is saved: the URL keeps its
+    hostname and the provider resolves it again, so a save-time answer says nothing about the connection."""
+    from freehand.runtime import plaintext
 
-    monkeypatch.setattr(workbench.socket, "getaddrinfo",
-                        lambda host, port, *a, **k: [(2, 1, 6, "", ("8.8.8.8", 0))])
-    with pytest.raises(workbench.WorkbenchError):
-        workbench.endpoint("http://not-lan.invalid:8791/v1")
-
-    # A name that does not resolve is never allowed by a CIDR entry: the lookup is what decides, so a failure
-    # must not fall through to "allow".
-    monkeypatch.setattr(workbench.socket, "getaddrinfo",
-                        lambda host, port, *a, **k: (_ for _ in ()).throw(OSError("no such host")))
-    with pytest.raises(workbench.WorkbenchError):
-        workbench.endpoint("http://unresolvable.invalid:8791/v1")
-
-def test_mixed_addresses_must_all_be_inside_the_allowance(monkeypatch):
-    """A name answering with both a private and a public address must not pass a CIDR allowance. The connection is
-    made by hostname, so the peer can pick the public one and send credentials over HTTP off the allowed network."""
     monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "192.168.0.0/16")
 
-    def answer(host, port, *a, **k):
-        return [(2, 1, 6, "", (ip, 0)) for ip in ("192.168.2.99", "8.8.8.8")]
+    def answer(ips):
+        monkeypatch.setattr(plaintext.socket, "getaddrinfo",
+                            lambda host, port, *a, **k: [(2, 1, 6, "", (ip, 0)) for ip in ips])
 
-    monkeypatch.setattr(workbench.socket, "getaddrinfo", answer)
-    with pytest.raises(workbench.WorkbenchError):
-        workbench.endpoint("http://dual-stack.invalid:8791/v1")
+    answer(["192.168.2.99"])
+    plaintext.check_url("http://lan.invalid:8791/v1")               # private: allowed
 
-    monkeypatch.setattr(workbench.socket, "getaddrinfo",
-                        lambda host, port, *a, **k: [(2, 1, 6, "", ("192.168.2.99", 0)),
-                                                     (2, 1, 6, "", ("192.168.2.100", 0))])
-    assert workbench.endpoint("http://all-private.invalid:8791/v1")
+    # A name answering with both a private and a public address must not pass. The connection is made by
+    # hostname, so the peer could pick the public one and send credentials over HTTP off the allowed network.
+    answer(["192.168.2.99", "8.8.8.8"])
+    with pytest.raises(plaintext.PlaintextEndpointError):
+        plaintext.check_url("http://lan.invalid:8791/v1")
 
-
-def test_hostname_allowance_is_case_insensitive(monkeypatch):
-    """DNS hostnames are case-insensitive, so an upper-case entry has to match an upper-case URL."""
-    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "LAN-HOST.Invalid")
-    assert workbench.endpoint("http://lan-host.invalid:8791/v1")
-    assert workbench.endpoint("http://LAN-HOST.Invalid:8791/v1")
+    answer(["8.8.8.8"])
+    with pytest.raises(plaintext.PlaintextEndpointError):
+        plaintext.check_url("http://pub.invalid:8791/v1")
 
 
-def test_hostname_only_allowance_does_not_reach_dns(monkeypatch):
-    """With no CIDR entry there is nothing a lookup could authorise, so rejecting must not pay for one."""
+def test_https_is_never_gated(monkeypatch):
+    """A check that broke encrypted traffic would be worse than the one it avoids."""
+    from freehand.runtime import plaintext
+
+    monkeypatch.delenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", raising=False)
+    monkeypatch.setattr(plaintext.socket, "getaddrinfo",
+                        lambda *a, **k: pytest.fail("https must not be resolved or gated"))
+    plaintext.check_url("https://example.invalid:8791/v1")
+
+
+def test_an_unresolvable_host_is_blocked(monkeypatch):
+    from freehand.runtime import plaintext
+
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "192.168.0.0/16")
+
+    def refuse(*a, **k):
+        raise plaintext.socket.gaierror("no such host")
+
+    monkeypatch.setattr(plaintext.socket, "getaddrinfo", refuse)
+    with pytest.raises(plaintext.PlaintextEndpointError):
+        plaintext.check_url("http://gone.invalid:8791/v1")
+
+
+def test_an_allowlisted_hostname_is_not_resolved(monkeypatch):
+    """An entry that matches the URL's own host needs no lookup: the name is not what decides, the entry is."""
+    from freehand.runtime import plaintext
+
     monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "lan-host.invalid")
-    monkeypatch.setattr(workbench.socket, "getaddrinfo",
-                        lambda *a, **k: pytest.fail("a hostname-only allowance must not resolve"))
-    assert workbench.endpoint("http://lan-host.invalid:8791/v1")
-    with pytest.raises(workbench.WorkbenchError):
-        workbench.endpoint("http://other-host.invalid:8791/v1")
+    monkeypatch.setattr(plaintext.socket, "getaddrinfo",
+                        lambda *a, **k: pytest.fail("an allowed hostname must not be resolved"))
+    plaintext.check_url("http://lan-host.invalid:8791/v1")
 
+
+def test_a_host_port_entry_does_not_authorise_the_bare_host(monkeypatch):
+    """`fd00::1:80` in the allowlist must not make `http://[fd00::1]/v1` acceptable. Those are different
+    destinations, and the old design reconstructed a host:port string to compare, which let one authorise the
+    other. Entries are matched to the host alone, so this is blocked."""
+    from freehand.runtime import plaintext
+
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "fd00::1:80")
+    monkeypatch.setattr(plaintext.socket, "getaddrinfo",
+                        lambda *a, **k: [(2, 1, 6, "", ("fd00::1", 0))])
+    with pytest.raises(plaintext.PlaintextEndpointError):
+        plaintext.check_url("http://[fd00::1]/v1")
