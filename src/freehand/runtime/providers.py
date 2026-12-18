@@ -43,11 +43,11 @@ from typing import Any, Callable, Iterator
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth, imagefiles
     from .calltrace import mark_cache_points
-    from .plaintext import check_url as _check_url
+    from .plaintext import PlaintextEndpointError, check_url as _check_url
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
     import imagefiles  # noqa: E402
-    from plaintext import check_url as _check_url  # noqa: E402
+    from plaintext import PlaintextEndpointError, check_url as _check_url  # noqa: E402
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
@@ -649,7 +649,18 @@ def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
             # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
             return self.do_open(_HTTPSConn, req, context=self._context)
 
-    return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler())
+    class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+        """Check each hop: the opener follows redirects itself, so an allowed host answering 302 to somewhere
+        else would otherwise carry the request — and its Authorization header — to a destination never checked."""
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            try:
+                _check_url(newurl)
+            except PlaintextEndpointError as exc:
+                raise urllib.error.URLError(str(exc)) from exc
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    return urllib.request.build_opener(_CheckedRedirect(), _HTTPHandler(), _HTTPSHandler())
 
 
 class _TrackedNetStream:

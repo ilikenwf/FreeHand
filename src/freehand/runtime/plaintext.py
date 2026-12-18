@@ -65,6 +65,20 @@ def resolve(hostname: str) -> list:
         raise PlaintextEndpointError(f"{hostname} could not be resolved.") from None
 
 
+def check_redirect(new_url: str, headers: dict | None = None) -> None:
+    """Refuse an http:// redirect to a destination that is not allowed.
+
+    The opener follows redirects itself, so checking only the URL that was asked for leaves the door open: an
+    allowed host answers 302 to somewhere else and urllib carries the request — and its Authorization header —
+    there without asking again. A redirect is a new destination, so it gets the same test as the first one.
+
+    Credentials are dropped rather than forwarded when the redirect leaves the allowed destination, which is what
+    urllib does anyway for a cross-host redirect, but only after the fact. Refusing here means the key is never
+    put on the wire to a host nobody allowed.
+    """
+    check_url(new_url)
+
+
 def check_url(url: str) -> None:
     """Refuse an http:// URL whose destination is not allowed, before anything is sent to it.
 
@@ -83,6 +97,11 @@ def check_url(url: str) -> None:
         return
     if parsed.scheme != "http" or not parsed.hostname:
         return
+    # Check what will actually be connected to. urlsplit's .hostname can disagree with the netloc the request is
+    # made with — `http://evil.invalid\@allowed/` parses as host "allowed" while the wire uses the whole netloc —
+    # and a provider URL carrying credentials is never legitimate anyway, so refuse rather than reason about it.
+    if parsed.username or parsed.password or "@" in (parsed.netloc or ""):
+        raise PlaintextEndpointError(f"{url} carries credentials in its host; plain http endpoints must not.")
     hostname = parsed.hostname
     if host_allowed(hostname):
         return

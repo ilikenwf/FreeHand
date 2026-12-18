@@ -470,3 +470,38 @@ def test_a_host_port_entry_does_not_authorise_the_bare_host(monkeypatch):
                         lambda *a, **k: [(2, 1, 6, "", ("fd00::1", 0))])
     with pytest.raises(plaintext.PlaintextEndpointError):
         plaintext.check_url("http://[fd00::1]/v1")
+
+
+def test_a_redirect_to_an_unallowed_host_is_refused(monkeypatch):
+    """The opener follows redirects itself, so checking the URL that was asked for is not enough: an allowed host
+    answering 302 to somewhere else would carry the request — and its Authorization header — to a host nobody
+    allowed. Each hop gets the same test."""
+    from freehand.runtime import plaintext
+
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "192.168.0.0/16")
+
+    # one name, two answers over time: the address that was fine at save time, and the one a later lookup gives
+    answers = {"lan.invalid": ["192.168.2.99"], "elsewhere.invalid": ["8.8.8.8"]}
+
+    def resolve(host, port, *a, **k):
+        if host not in answers:
+            raise plaintext.socket.gaierror("no such host")
+        return [(2, 1, 6, "", (ip, 0)) for ip in answers[host]]
+
+    monkeypatch.setattr(plaintext.socket, "getaddrinfo", resolve)
+    plaintext.check_url("http://lan.invalid:8791/v1")                     # the first hop is allowed
+    with pytest.raises(plaintext.PlaintextEndpointError):
+        plaintext.check_url("http://elsewhere.invalid:8791/v1")           # the hop the server redirected to is not
+
+
+def test_credentials_in_the_host_are_refused(monkeypatch):
+    r"""urlsplit's .hostname can disagree with the netloc the request is actually made with — `evil.invalid\@allowed`
+    parses as host "allowed" while the wire uses the whole netloc — so a check reading one and connecting to the
+    other would be bypassed. A provider URL with credentials in it is never legitimate; refuse it rather than
+    reason about which of the two parses wins."""
+    from freehand.runtime import plaintext
+
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "allowed")
+    for url in ("http://evil.invalid\\@allowed/v1", "http://allowed@evil.invalid/v1"):
+        with pytest.raises(plaintext.PlaintextEndpointError):
+            plaintext.check_url(url)
