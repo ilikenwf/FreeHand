@@ -419,3 +419,37 @@ def test_cidr_allowance_matches_the_resolved_address(monkeypatch):
     with pytest.raises(workbench.WorkbenchError):
         workbench.endpoint("http://unresolvable.invalid:8791/v1")
 
+def test_mixed_addresses_must_all_be_inside_the_allowance(monkeypatch):
+    """A name answering with both a private and a public address must not pass a CIDR allowance. The connection is
+    made by hostname, so the peer can pick the public one and send credentials over HTTP off the allowed network."""
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "192.168.0.0/16")
+
+    def answer(host, port, *a, **k):
+        return [(2, 1, 6, "", (ip, 0)) for ip in ("192.168.2.99", "8.8.8.8")]
+
+    monkeypatch.setattr(workbench.socket, "getaddrinfo", answer)
+    with pytest.raises(workbench.WorkbenchError):
+        workbench.endpoint("http://dual-stack.invalid:8791/v1")
+
+    monkeypatch.setattr(workbench.socket, "getaddrinfo",
+                        lambda host, port, *a, **k: [(2, 1, 6, "", ("192.168.2.99", 0)),
+                                                     (2, 1, 6, "", ("192.168.2.100", 0))])
+    assert workbench.endpoint("http://all-private.invalid:8791/v1")
+
+
+def test_hostname_allowance_is_case_insensitive(monkeypatch):
+    """DNS hostnames are case-insensitive, so an upper-case entry has to match an upper-case URL."""
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "LAN-HOST.Invalid")
+    assert workbench.endpoint("http://lan-host.invalid:8791/v1")
+    assert workbench.endpoint("http://LAN-HOST.Invalid:8791/v1")
+
+
+def test_hostname_only_allowance_does_not_reach_dns(monkeypatch):
+    """With no CIDR entry there is nothing a lookup could authorise, so rejecting must not pay for one."""
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "lan-host.invalid")
+    monkeypatch.setattr(workbench.socket, "getaddrinfo",
+                        lambda *a, **k: pytest.fail("a hostname-only allowance must not resolve"))
+    assert workbench.endpoint("http://lan-host.invalid:8791/v1")
+    with pytest.raises(workbench.WorkbenchError):
+        workbench.endpoint("http://other-host.invalid:8791/v1")
+

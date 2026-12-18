@@ -262,22 +262,36 @@ def _plaintext_endpoint_ok(parsed) -> bool:
                if item.strip()]
     if not allowed:
         return False
-    if hostname in allowed or f"{hostname}:{parsed.port or (443 if parsed.scheme == 'https' else 80)}" in allowed:
+    # DNS hostnames are case-insensitive, so an entry is compared the same way the URL's is.
+    names = {item.lower() for item in allowed if "/" not in item}
+    if hostname in names or f"{hostname}:{parsed.port or (443 if parsed.scheme == 'https' else 80)}" in names:
         return True
-    try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(hostname, None)}
-    except (socket.gaierror, OSError):
-        return False                                  # an unresolvable name is not allowed by a CIDR entry
+    networks = []
     for item in allowed:
         if "/" not in item:
             continue
         try:
-            network = ipaddress.ip_network(item, strict=False)
+            networks.append(ipaddress.ip_network(item, strict=False))
         except ValueError:
             continue
-        if any(ipaddress.ip_address(address) in network for address in addresses):
-            return True
-    return False
+    if not networks:
+        return False                                  # nothing to resolve against: no point paying for a lookup
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(hostname, None)}
+    except (socket.gaierror, OSError):
+        return False                                  # an unresolvable name is not allowed by a CIDR entry
+    # Every address has to be inside the allowance, not just one of them. A name that answers with both a private
+    # and a public address would otherwise pass, and the connection is made by hostname — so the peer could pick
+    # the public one and send credentials over HTTP outside the network the person allowed.
+    resolved = set()
+    for address in addresses:
+        try:
+            resolved.add(ipaddress.ip_address(address))
+        except ValueError:
+            return False
+    if not resolved:
+        return False
+    return all(any(ip in network for network in networks) for ip in resolved)
 
 
 def endpoint(value: Any) -> str:
