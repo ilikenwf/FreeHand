@@ -249,7 +249,7 @@ def endpoint(value: Any) -> str:
         require(parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username
                 and not parsed.password and not parsed.query and not parsed.fragment,
                 "Use an http(s) endpoint without credentials, query parameters or fragments.")
-        require(parsed.scheme == "https" or plaintext.host_allowed(parsed.hostname or ""),
+        require(parsed.scheme == "https" or plaintext.host_allowed_by_name(parsed.hostname or ""),
                 "Remote endpoints must use HTTPS. HTTP is allowed only on loopback, or for a host or network "
                 "listed in FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS.")
     except ValueError:

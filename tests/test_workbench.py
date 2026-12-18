@@ -505,3 +505,39 @@ def test_credentials_in_the_host_are_refused(monkeypatch):
     for url in ("http://evil.invalid\\@allowed/v1", "http://allowed@evil.invalid/v1"):
         with pytest.raises(plaintext.PlaintextEndpointError):
             plaintext.check_url(url)
+
+
+def test_no_allowance_means_plain_http_is_left_alone(monkeypatch):
+    """The default has to stay the default. Enforcing a rule nobody opted into would break existing setups — a
+    plain http proxy on a private network, say — while the PR claims the default is unchanged."""
+    from freehand.runtime import plaintext
+
+    monkeypatch.delenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", raising=False)
+    monkeypatch.setattr(plaintext.socket, "getaddrinfo",
+                        lambda *a, **k: [(2, 1, 6, "", ("10.0.0.5", 0))])
+    plaintext.check_url("http://private-proxy.internal:8080/v1")          # untouched, as before
+
+
+def test_an_exact_address_entry_does_not_authorise_a_name_resolving_to_it(monkeypatch):
+    """An exact `192.168.2.99` entry admits that address, not any hostname that happens to resolve to it — the
+    virtual host would otherwise receive the credentials."""
+    from freehand.runtime import plaintext
+
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "192.168.2.99")
+    monkeypatch.setattr(plaintext.socket, "getaddrinfo",
+                        lambda *a, **k: [(2, 1, 6, "", ("192.168.2.99", 0))])
+    with pytest.raises(plaintext.PlaintextEndpointError):
+        plaintext.check_url("http://unlisted.invalid:8791/v1")
+
+
+def test_refusals_do_not_repeat_the_url(monkeypatch):
+    """A hand-configured endpoint can carry a password or key in userinfo, path or query, and this message reaches
+    the call trace. Name the host, never the URL."""
+    from freehand.runtime import plaintext
+
+    monkeypatch.setenv("FREEHAND_ALLOW_PLAINTEXT_ENDPOINTS", "192.168.0.0/16")
+    monkeypatch.setattr(plaintext.socket, "getaddrinfo",
+                        lambda *a, **k: [(2, 1, 6, "", ("8.8.8.8", 0))])
+    with pytest.raises(plaintext.PlaintextEndpointError) as caught:
+        plaintext.check_url("http://user:hunter2@public.invalid:8791/v1?key=abc")
+    assert "hunter2" not in str(caught.value) and "key=abc" not in str(caught.value)
