@@ -70,3 +70,26 @@ def test_a_refusal_names_the_host_and_never_the_url(allow):
     reason = plaintext.problem("http://user:hunter2@public.invalid:8791/v1?key=abc")
     assert reason is not None
     assert "hunter2" not in reason and "key=abc" not in reason and "public.invalid" in reason
+
+
+@pytest.mark.parametrize("bad", ["192.168.0.0/33", "192.168.0/16", "not-a-network", ""])
+def test_a_malformed_cidr_entry_allows_nothing(allow, bad):
+    """Fail closed. A malformed entry matching nothing is a typo to live with; the same entry matching
+    0.0.0.0/0 is a typo that turns one LAN range into plain http to every IPv4 host."""
+    allow(bad)
+    assert not plaintext.allowed_endpoint("http://8.8.8.8/v1")
+    assert not plaintext.allowed_endpoint("http://192.168.2.99/v1")
+
+
+def test_one_bad_entry_does_not_widen_the_rest(allow):
+    """A typo beside a good entry must not let the good entry through as though it were the broad one."""
+    allow("bogus/24,192.168.0.0/16")
+    assert plaintext.allowed_endpoint("http://192.168.2.99/v1")      # the good entry still works
+    assert not plaintext.allowed_endpoint("http://172.16.0.1/v1")    # the bad one allows nothing
+
+
+def test_ipv6_is_matched_against_ipv6_only(allow):
+    allow("fd00::/8")
+    assert plaintext.allowed_endpoint("http://[fd00::1]/v1")
+    allow("192.168.0.0/16")
+    assert not plaintext.allowed_endpoint("http://[fd00::1]/v1")

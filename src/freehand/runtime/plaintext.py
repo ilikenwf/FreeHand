@@ -50,14 +50,20 @@ def allowed_endpoint(url: str) -> bool:
         ip = ipaddress.ip_address(hostname)
     except ValueError:
         return False                                  # a hostname needs an exact entry; see the docstring
-    return any(ip in _network(item) for item in allowed if "/" in item)
+    return any(ip in network for item in allowed if "/" in item
+               for network in [_network(item)] if network is not None)
 
 
 def _network(item: str):
+    """The network a CIDR entry names, or None if the entry is not one.
+
+    Fail closed: a malformed entry matches nothing rather than widening the allowance to everything. `0.0.0.0/0`
+    as a fallback would turn a typo like `192.168.0.0/33` into plain http to every IPv4 host.
+    """
     try:
         return ipaddress.ip_network(item, strict=False)
     except ValueError:
-        return ipaddress.ip_network("0.0.0.0/0")
+        return None
 
 
 def problem(url: str) -> str | None:
